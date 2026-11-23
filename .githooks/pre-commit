@@ -1,0 +1,3 @@
+#!/bin/sh
+# Blocks commits that contain secrets or the owner's private words. See scripts/check-private.mjs.
+exec node scripts/check-private.mjs

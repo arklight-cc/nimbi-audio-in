@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Secrets and private data: never commit (docs/DESIGN.md §1.2)
+.env
+.env.*
+!.env.example
+config/local.toml
+data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.private-words
