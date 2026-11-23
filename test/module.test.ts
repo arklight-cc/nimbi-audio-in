@@ -1,0 +1,152 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Kernel, type NimbiModule, type SttOutcome, type SttService, type TurnService } from '@arklight/nimbi-kernel';
+import { describe, expect, it } from 'vitest';
+import { HearingModule } from '../src/index.ts';
+
+/** 20 ms of 16 kHz mono at one 16-bit level. 3000 is about -21 dB, above the default floor. */
+const packet = (level = 3000) => new Float32Array(320).fill(level / 32768);
+const flush = () => new Promise((r) => setImmediate(r));
+
+function provider<K extends 'stt' | 'turn'>(name: K, impl: K extends 'stt' ? SttService : TurnService): NimbiModule {
+  return { id: name, provides: [name], needs: [], start: async (ctx) => ctx.services.provide(name, impl as never), stop: async () => {} };
+}
+
+function setup(config: Record<string, unknown> = {}, turn?: TurnService) {
+  let t = 0;
+  const calls: string[] = [];
+  const say = (stage: string, s: Float32Array): SttOutcome => ({ text: `${stage} ${Math.round((s.length / 16000) * 1000)}ms`, ms: 5, ...(stage === 'quick' ? { event: 'Speech', emotion: 'HAPPY' } : {}) });
+  const stt: SttService = {
+    busy: false,
+    partial: async (s) => (calls.push(`partial ${s.length}`), say('quick', s)),
+    final: async (s) => (calls.push(`final ${s.length}`), say('accurate', s)),
+  };
+  const hearing = new HearingModule({ now: () => t, timer: false });
+  const k = new Kernel({ config: { hearing: config }, dataRoot: mkdtempSync(join(tmpdir(), 'hearing-')) });
+  k.add(hearing, provider('stt', stt));
+  if (turn) k.add(provider('turn', turn));
+  const events: [string, unknown][] = [];
+  for (const name of ['hear.start', 'hear.partial', 'hear.early', 'hear.early-dropped', 'hear.stop', 'hear.end', 'hear.failed'] as const) {
+    k.bus.on(name, (p) => {
+      events.push([name, p]);
+    });
+  }
+  /** Speaks for ms (one packet per 20 ms, ticking along), or stays silent for ms. */
+  const speak = (ms: number) => {
+    for (const end = t + ms; t < end; t += 20) {
+      k.bus.emit('voice.audio', { samples: packet(), at: t });
+      hearing.tick();
+    }
+  };
+  const silent = (ms: number) => {
+    for (const end = t + ms; t < end; t += 20) hearing.tick();
+  };
+  const names = () => events.map(([n]) => n);
+  return { k, hearing, speak, silent, events, names, calls };
+}
+
+describe('hearing', () => {
+  it('cuts an utterance and gives the quick transcript; the accurate one on request', async () => {
+    const h = setup({ earlyReplyMs: 0 });
+    await h.k.start();
+    h.speak(1000);
+    expect(h.k.services.get('hearing').speaking).toBe(true);
+    h.silent(600);
+    await flush();
+    expect(h.names()).toEqual(['hear.start', 'hear.stop', 'hear.end']);
+    const end = h.events[2]![1] as { id: number; quick: SttOutcome; fromEarly: boolean; tags: unknown; durationMs: number };
+    expect(end).toMatchObject({ quick: { text: 'quick 1000ms' }, fromEarly: false, tags: { event: 'Speech', emotion: 'HAPPY' }, durationMs: 1000 });
+    expect((await h.k.services.get('hearing').accurate(end.id)).text).toBe('accurate 1000ms');
+    await expect(h.k.services.get('hearing').accurate(end.id + 1)).rejects.toThrow('no longer kept');
+    await h.k.stop();
+  });
+
+  it('makes the early transcript at a short gap and uses it when no voice follows', async () => {
+    const h = setup();
+    await h.k.start();
+    h.speak(800);
+    h.silent(220); // past the 200 ms gap: the early transcript of the 800 ms so far
+    await flush();
+    expect(h.events.at(-1)).toEqual(['hear.early', { text: 'accurate 800ms', durationMs: 800, emotion: 'HAPPY', event: 'Speech' }]);
+    h.silent(400);
+    await flush();
+    const end = h.events.at(-1)![1] as { id: number; quick: SttOutcome; fromEarly: boolean; tags: unknown };
+    expect(end).toMatchObject({ quick: { text: 'accurate 800ms' }, fromEarly: true, tags: { event: 'Speech' } });
+    const before = h.calls.length;
+    expect((await h.k.services.get('hearing').accurate(end.id)).text).toBe('accurate 800ms');
+    expect(h.calls.length).toBe(before); // not recognized again
+    await h.k.stop();
+  });
+
+  it('drops the early transcript when the voice comes back', async () => {
+    const h = setup();
+    await h.k.start();
+    h.speak(600);
+    h.silent(220);
+    await flush();
+    h.speak(400);
+    expect(h.names()).toEqual(['hear.start', 'hear.early', 'hear.early-dropped']);
+    h.silent(220); // a new gap: a new early transcript
+    await flush();
+    h.speak(200); // and voice again
+    // the last gap starts a third early transcript, of the whole utterance; the end comes before it is
+    // announced (no await in between), and the end still uses it
+    h.silent(600);
+    await flush();
+    expect(h.names().slice(3)).toEqual(['hear.early', 'hear.early-dropped', 'hear.stop', 'hear.end']);
+    expect(h.events.at(-1)![1]).toMatchObject({ fromEarly: true, quick: { text: 'accurate 1200ms' } });
+    await h.k.stop();
+  });
+
+  it('while watched, makes quick transcripts every 200 ms after 300 ms, and repeats the last when audio stops growing', async () => {
+    const h = setup({ earlyReplyMs: 0, endSilenceMs: 1000 });
+    const ticks: (number | null)[] = [];
+    h.k.bus.on('hear.tick', ({ watchedMs }) => {
+      ticks.push(watchedMs);
+    });
+    h.k.bus.on('hear.start', () => h.k.services.get('hearing').watch(0));
+    await h.k.start();
+    h.speak(700);
+    await flush();
+    const partials = () => h.events.filter(([n]) => n === 'hear.partial').map(([, p]) => p as { text: string; audioMs: number; again: boolean });
+    expect(partials().map((p) => [p.text, p.audioMs])).toEqual([['quick 300ms', 300], ['quick 500ms', 500], ['quick 700ms', 700]]);
+    expect(ticks.slice(0, 2)).toEqual([20, 40]);
+    h.silent(400); // no new audio: the last text again, with the time so far
+    expect(partials().slice(3).map((p) => [p.text, p.audioMs, p.again])).toEqual([['quick 700ms', 700, true], ['quick 700ms', 700, true]]);
+    h.k.services.get('hearing').unwatch();
+    const n = partials().length;
+    h.silent(400);
+    expect(partials().length).toBe(n);
+    await h.k.stop();
+  });
+
+  it('waits longer for the end when end-of-turn detection says more is coming', async () => {
+    const p = { value: 0.2 };
+    const h = setup({ earlyReplyMs: 0 }, { complete: async () => p.value });
+    await h.k.start();
+    h.speak(600);
+    h.silent(220);
+    await flush();
+    h.silent(1000); // past the usual 500 ms: still going
+    expect(h.names()).toEqual(['hear.start']);
+    h.silent(400); // 1500 ms after the voice
+    await flush();
+    expect(h.names()).toEqual(['hear.start', 'hear.stop', 'hear.end']);
+    expect(h.k.logs.recent().some((r) => r.msg.startsWith('  more is coming (end-of-turn 0.20'))).toBe(true);
+    await h.k.stop();
+  });
+
+  it('the vol command shows and sets the floors', async () => {
+    const h = setup();
+    await h.k.start();
+    const out: string[] = [];
+    const io = { out: (l: string) => out.push(l), err: (l: string) => out.push(`ERR ${l}`) };
+    const owner = { permissions: new Set(['observe', 'control'] as const) };
+    expect(await h.k.commands.exec('vol -20 -35', owner, io)).toBe(0);
+    expect(await h.k.commands.exec('vol 5', owner, io)).toBe(1);
+    expect(out).toEqual(['voice floor -20 dB, quiet floor -35 dB', 'ERR vol: wants dB from -100 to 0, got "5"']);
+    expect(h.k.services.get('hearing').levels).toEqual({ minVolumeDb: -20, quietMinDb: -35 });
+    await h.k.stop();
+  });
+});

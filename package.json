@@ -16,7 +16,9 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "check:private": "node scripts/check-private.mjs"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@arklight/nimbi-kernel": "link:../nimbi-kernel"
+  },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "tsx": "^4.19.0",

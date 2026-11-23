@@ -1,0 +1,295 @@
+import { parseSection, z, type HeardUtterance, type HearingService, type ModuleContext, type NimbiModule, type SttOutcome, type SttService, type TurnService } from '@arklight/nimbi-kernel';
+import { IN_RATE, UtteranceSegmenter, type Utterance } from './segmenter.ts';
+
+export const hearingConfigSchema = z
+  .object({
+    /** A gap in the voice this long ends the utterance. */
+    endSilenceMs: z.number().int().positive().default(500),
+    /** A gap this long makes the early transcript, so a reply can start before the end is decided (0: never). */
+    earlyReplyMs: z.number().int().nonnegative().default(200),
+    /**
+     * End-of-turn detection (Smart Turn, 2026-11-21). At a gap, how likely the speaker has finished (0 to 1);
+     * below turnThreshold ("more is coming") the gap that ends the utterance grows to turnHoldMs.
+     * Off when there is no `turn` service.
+     */
+    turnDetect: z.boolean().default(true),
+    turnThreshold: z.number().min(0).max(1).default(0.5),
+    turnHoldMs: z.number().int().positive().default(1500),
+    /**
+     * Loudness floor for voice (dB; 0 is the maximum). Quieter sound is ignored. Raise it (e.g. -40 to -20)
+     * when noise or breath starts utterances; lower it when quiet voice is missed.
+     */
+    minVolumeDb: z.number().min(-100).max(0).default(-26),
+    /**
+     * Floor for quiet voice (dB). Sound above it for quietSustainMs counts as mumbling and starts an utterance
+     * back where it began. While speaking, the voice continues until it drops below this (fading endings stay).
+     */
+    quietMinDb: z.number().min(-100).max(0).default(-38),
+    quietSustainMs: z.number().int().positive().default(2500),
+    /** Longest utterance; cut there. */
+    maxMs: z.number().int().positive().default(30_000),
+    /** While watching: how often to make a quick transcript, how much audio it covers at most, and from when. */
+    partialEveryMs: z.number().int().positive().default(200),
+    partialUntilMs: z.number().int().positive().default(3000),
+    partialFromMs: z.number().int().nonnegative().default(300),
+  })
+  .strict();
+export type HearingConfig = z.output<typeof hearingConfigSchema>;
+
+type Early = {
+  lastAudibleAt: number;
+  result: Promise<SttOutcome>;
+  tags: Promise<SttOutcome>;
+  /** hear.early was sent for it. */
+  sent: boolean;
+};
+
+/**
+ * The ears: the owner's voice (voice.audio) cut into utterances and written down. It judges nothing about
+ * meaning; the character decides what an utterance is and what to do.
+ *
+ * Flow: audio arrives -> segmenter finds the start and end -> at a short gap, end-of-turn detection and the
+ * early transcript -> at the end, the quick transcript (hear.end) and, when asked, the accurate one.
+ * While watched, a quick transcript of the audio so far every partialEveryMs (hear.partial).
+ */
+export class HearingModule implements NimbiModule {
+  readonly id = 'hearing';
+  readonly configSection = 'hearing';
+  readonly provides = ['hearing'];
+  readonly needs = ['stt'];
+  readonly wants = ['turn'];
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private tickFn: (() => void) | null = null;
+  private readonly now: () => number;
+  private readonly ownTimer: boolean;
+
+  /** Tests pass a clock and drive tick() themselves (timer: false). */
+  constructor(opts: { now?: () => number; timer?: boolean } = {}) {
+    this.now = opts.now ?? (() => performance.now());
+    this.ownTimer = opts.timer ?? true;
+  }
+
+  /** One step of the 20 ms loop (the module runs it itself unless constructed with timer: false). */
+  tick(): void {
+    this.tickFn?.();
+  }
+
+  async start(ctx: ModuleContext): Promise<void> {
+    const cfg = parseSection(hearingConfigSchema, ctx.config, 'hearing');
+    const stt: SttService = ctx.services.get('stt');
+    const turn: TurnService | undefined = cfg.turnDetect && ctx.services.has('turn') ? ctx.services.get('turn') : undefined;
+    const levels = { minVolumeDb: cfg.minVolumeDb, quietMinDb: cfg.quietMinDb };
+    const seg = new UtteranceSegmenter({
+      endSilenceMs: cfg.endSilenceMs,
+      maxMs: cfg.maxMs,
+      minVolumeDb: () => levels.minVolumeDb,
+      quietMinDb: () => levels.quietMinDb,
+      quietSustainMs: cfg.quietSustainMs,
+      pauseMs: cfg.earlyReplyMs || (turn ? 200 : 0),
+    });
+    const { bus, log } = ctx;
+    const now = this.now;
+
+    // ---- end-of-turn detection, and counting how often it was right (no audio is kept, 2026-11-21) ----
+    // After a gap the speaker either went on (before the end, or within turnHoldMs after it) or finished.
+    // "More is coming" and went on, or "finished" and finished, is right.
+    const stats = { right: 0, total: 0 };
+    let turnPending: { p: number; held: boolean } | null = null;
+    let turnAfterEnd: { p: number; held: boolean; endAudioAt: number } | null = null;
+    const outcome = (j: { p: number; held: boolean }, continued: boolean) => {
+      const right = j.held === continued;
+      stats.total++;
+      if (right) stats.right++;
+      log.info(`  -> ${continued ? 'went on' : 'finished'} (end-of-turn ${j.p.toFixed(2)} was ${right ? 'right' : 'wrong'}; ${stats.right}/${stats.total} so far)`);
+    };
+    const judgeTurn = (samples: Float32Array) => {
+      if (!turn) return;
+      const at = seg.lastAudibleAt;
+      // the model was trained on voice followed by a short silence: add the gap so far (about 0.2 s)
+      const withGap = new Float32Array(samples.length + 3200);
+      withGap.set(samples);
+      const t0 = now();
+      void turn
+        .complete(withGap)
+        .then((p) => {
+          if (!seg.speaking || seg.lastAudibleAt !== at) return; // already ended, or speaking again
+          const ms = Math.round(now() - t0);
+          turnPending = { p, held: p < cfg.turnThreshold };
+          if (p < cfg.turnThreshold) {
+            seg.holdEnd(cfg.turnHoldMs);
+            log.info(`  more is coming (end-of-turn ${p.toFixed(2)}, ${ms}ms); waiting up to ${(cfg.turnHoldMs / 1000).toFixed(1)} s`);
+          } else log.info(`  finished (end-of-turn ${p.toFixed(2)}, ${ms}ms)`);
+        })
+        .catch((e: unknown) => log.warn(`  end-of-turn detection failed: ${e instanceof Error ? e.message : String(e)}`));
+    };
+
+    // ---- the early transcript: made at a gap; when no voice follows, the utterance is the same audio ----
+    let early: Early | null = null;
+    const dropEarly = () => {
+      if (early?.sent) bus.emit('hear.early-dropped', {});
+      early = null;
+    };
+    seg.onPause = (samples) => {
+      judgeTurn(samples);
+      if (!cfg.earlyReplyMs) return;
+      const e: Early = { lastAudibleAt: seg.lastAudibleAt, result: stt.final(samples), tags: stt.partial(samples), sent: false };
+      e.result.catch(() => {});
+      e.tags.catch(() => {});
+      early = e;
+      void e.result.then(async (r) => {
+        if (early !== e || !r.text.trim()) return;
+        // how the voice sounded (laughing, ...) comes from the fast stage, which returns right after
+        const tags = await e.tags.catch(() => null);
+        if (early !== e) return;
+        e.sent = true;
+        bus.emit('hear.early', { text: r.text, durationMs: (samples.length / IN_RATE) * 1000, emotion: tags?.emotion, event: tags?.event });
+      }, () => {});
+    };
+    seg.onResume = () => {
+      dropEarly();
+      if (turnPending) outcome(turnPending, true);
+      turnPending = null;
+    };
+
+    // ---- watching: quick transcripts of the audio so far ----
+    let watchFrom: number | null = null;
+    let lastPartialAt = 0;
+    let lastPartialLen = -1;
+    let lastPartialText = '';
+    const watch = (fromMs = seg.elapsedAudioMs) => {
+      watchFrom = fromMs;
+      lastPartialAt = now();
+      lastPartialLen = -1;
+      lastPartialText = '';
+    };
+
+    seg.onStart = (at) => {
+      // the last end-of-turn verdict: speaking again right after the end counts as going on
+      if (turnAfterEnd) outcome(turnAfterEnd, at - turnAfterEnd.endAudioAt < cfg.turnHoldMs);
+      turnAfterEnd = null;
+      watchFrom = null;
+      bus.emit('hear.start', { at });
+    };
+
+    let nextId = 1;
+    let last: { id: number; u: Utterance; early: Promise<SttOutcome> | null } | null = null;
+    seg.onEnd = (u) => {
+      if (turnPending) turnAfterEnd = { ...turnPending, endAudioAt: u.lastAudioAt };
+      turnPending = null;
+      watchFrom = null;
+      // no voice after the gap: the early transcript is of the same audio
+      const spec = early && early.lastAudibleAt === u.lastAudioAt ? early : null;
+      if (!spec) dropEarly();
+      early = null;
+      const id = nextId++;
+      last = { id, u, early: spec?.result ?? null };
+      bus.emit('hear.stop', { id, at: now() });
+      void (async () => {
+        try {
+          const specResult = spec ? await spec.result.catch(() => null) : null;
+          const quick = specResult ?? (await stt.partial(u.samples));
+          // the accurate stage tells nothing about the voice; then use the fast stage run at the gap
+          const tags = quick.event !== undefined || quick.emotion !== undefined ? quick : spec ? await spec.tags.catch(() => null) : null;
+          const heard: HeardUtterance = {
+            id,
+            quick,
+            fromEarly: specResult !== null,
+            tags: tags ? { emotion: tags.emotion, event: tags.event } : null,
+            durationMs: u.durationMs,
+            voicedMs: u.voicedMs,
+            avgDb: u.avgDb,
+            peakDb: u.peakDb,
+            quiet: u.quiet,
+          };
+          lastVoice = { avgDb: u.avgDb, peakDb: u.peakDb, voicedMs: u.voicedMs, quiet: u.quiet, text: quick.text };
+          bus.emit('hear.end', heard);
+        } catch (e) {
+          bus.emit('hear.failed', { id, message: e instanceof Error ? e.message : String(e), durationMs: u.durationMs });
+        }
+      })();
+    };
+    let lastVoice: { avgDb: number; peakDb: number; voicedMs: number; quiet: boolean; text: string } | null = null;
+
+    const tick = () => {
+      const t = now();
+      seg.tick(t);
+      if (!seg.speaking) return;
+      bus.emit('hear.tick', { at: t, elapsedAudioMs: seg.elapsedAudioMs, watchedMs: watchFrom === null ? null : seg.elapsedAudioMs - watchFrom });
+      if (watchFrom === null) return;
+      const elapsed = seg.elapsedAudioMs - watchFrom;
+      if (t - lastPartialAt < cfg.partialEveryMs || elapsed < cfg.partialFromMs || stt.busy) return;
+      lastPartialAt = t;
+      const audio = seg.snapshot(cfg.partialUntilMs, watchFrom);
+      if (audio.length === lastPartialLen) {
+        // no new audio (just after the voice stopped): the same text again, so a pending stop word can settle
+        bus.emit('hear.partial', { text: lastPartialText, audioMs: elapsed, ms: 0, at: t, again: true });
+        return;
+      }
+      lastPartialLen = audio.length;
+      const audioMs = (audio.length / IN_RATE) * 1000;
+      void stt.partial(audio).then(
+        (r) => {
+          lastPartialText = r.text;
+          bus.emit('hear.partial', { text: r.text, audioMs, ms: r.ms, at: now(), again: false });
+        },
+        () => {},
+      );
+    };
+
+    bus.on('voice.audio', ({ samples, at }) => seg.push(samples, at));
+    this.tickFn = tick;
+    if (this.ownTimer) {
+      this.timer = setInterval(tick, 20);
+      this.timer.unref();
+    }
+
+    const service: HearingService = {
+      get speaking() {
+        return seg.speaking;
+      },
+      get elapsedAudioMs() {
+        return seg.elapsedAudioMs;
+      },
+      watch,
+      unwatch: () => {
+        watchFrom = null;
+      },
+      accurate: (id) => {
+        if (!last || last.id !== id) return Promise.reject(new Error(`utterance ${id} is no longer kept`));
+        return last.early ? last.early.catch(() => stt.final(last!.u.samples)) : stt.final(last.u.samples);
+      },
+      levels,
+    };
+    ctx.services.provide('hearing', service);
+
+    ctx.commands.register({
+      name: 'vol',
+      summary: 'show or set the loudness floors for voice',
+      usage: 'vol [dB] [quiet dB]',
+      description: 'Without arguments: the floors and the loudness of the last utterance.\nvol -20 -35 sets the voice floor and the quiet-voice floor (dB, 0 is the maximum).',
+      permission: 'control',
+      run: ({ args, out }) => {
+        if (args.length > 0) {
+          const [v, q] = args.map(Number);
+          const ok = (x: number | undefined) => x !== undefined && Number.isFinite(x) && x <= 0 && x >= -100;
+          if (!ok(v) || (args.length > 1 && !ok(q))) throw new Error(`wants dB from -100 to 0, got "${args.join(' ')}"`);
+          levels.minVolumeDb = v!;
+          if (args.length > 1) levels.quietMinDb = q!;
+          if (levels.quietMinDb > levels.minVolumeDb) levels.quietMinDb = levels.minVolumeDb;
+        }
+        out(`voice floor ${levels.minVolumeDb} dB, quiet floor ${levels.quietMinDb} dB`);
+        if (args.length === 0 && lastVoice) {
+          const l = lastVoice;
+          out(`last utterance: mean ${l.avgDb.toFixed(0)} dB, peak ${l.peakDb.toFixed(0)} dB, voiced ${Math.round(l.voicedMs)}ms${l.quiet ? ' (quiet)' : ''} "${l.text}"`);
+        }
+      },
+    });
+    log.info(`hearing: end after ${cfg.endSilenceMs}ms${turn ? ', with end-of-turn detection' : ''}${cfg.earlyReplyMs ? `, early transcript after ${cfg.earlyReplyMs}ms` : ''}`);
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.tickFn = null;
+  }
+}

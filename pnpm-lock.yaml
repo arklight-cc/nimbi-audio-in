@@ -7,6 +7,10 @@ settings:
 importers:
 
   .:
+    dependencies:
+      '@arklight/nimbi-kernel':
+        specifier: link:../nimbi-kernel
+        version: link:../nimbi-kernel
     devDependencies:
       '@types/node':
         specifier: ^22.0.0
