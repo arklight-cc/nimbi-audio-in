@@ -32,6 +32,13 @@ export const hearingConfigSchema = z
     partialEveryMs: z.number().int().positive().default(200),
     partialUntilMs: z.number().int().positive().default(3000),
     partialFromMs: z.number().int().nonnegative().default(300),
+    /**
+     * Others in the call (voice.other): each person's voice cut into utterances of its own and written down
+     * with the quick stage only (hear.other). No early transcript, no end-of-turn detection.
+     */
+    others: z.boolean().default(true),
+    /** A gap this long ends someone else's utterance. */
+    othersEndSilenceMs: z.number().int().positive().default(700),
   })
   .strict();
 export type HearingConfig = z.output<typeof hearingConfigSchema>;
@@ -237,9 +244,53 @@ export class HearingModule implements NimbiModule {
     };
 
     bus.on('voice.audio', ({ samples, at }) => seg.push(samples, at));
-    this.tickFn = tick;
+
+    // ---- others in the call: one segmenter each, the quick transcript only (2026-11-25) ----
+    const others = new Map<string, { seg: UtteranceSegmenter; name: string; lastAt: number }>();
+    const otherOf = (userId: string, name: string) => {
+      let o = others.get(userId);
+      if (!o) {
+        const s = new UtteranceSegmenter({ endSilenceMs: cfg.othersEndSilenceMs, maxMs: cfg.maxMs, minVolumeDb: () => levels.minVolumeDb, quietMinDb: () => levels.quietMinDb, quietSustainMs: cfg.quietSustainMs });
+        const entry = { seg: s, name, lastAt: now() };
+        s.onStart = (at) => bus.emit('hear.other-start', { userId, name: entry.name, at });
+        s.onEnd = (u) => {
+          void stt.partial(u.samples).then(
+            (r) => {
+              if (!r.text.trim()) return;
+              bus.emit('hear.other', {
+                userId,
+                name: entry.name,
+                text: r.text,
+                durationMs: u.durationMs,
+                voicedMs: u.voicedMs,
+                avgDb: u.avgDb,
+                peakDb: u.peakDb,
+                tags: r.emotion !== undefined || r.event !== undefined ? { emotion: r.emotion, event: r.event } : null,
+              });
+            },
+            (e: unknown) => log.warn(`  could not write down ${entry.name}: ${e instanceof Error ? e.message : String(e)}`),
+          );
+        };
+        o = entry;
+        others.set(userId, o);
+      }
+      o.name = name;
+      o.lastAt = now();
+      return o;
+    };
+    if (cfg.others) bus.on('voice.other', ({ userId, name, samples, at }) => otherOf(userId, name).seg.push(samples, at));
+    const tickAll = () => {
+      tick();
+      const t = now();
+      for (const [id, o] of others) {
+        o.seg.tick(t);
+        // someone quiet for ten minutes: let go of their segmenter (made again when they speak)
+        if (!o.seg.speaking && t - o.lastAt > 600_000) others.delete(id);
+      }
+    };
+    this.tickFn = tickAll;
     if (this.ownTimer) {
-      this.timer = setInterval(tick, 20);
+      this.timer = setInterval(tickAll, 20);
       this.timer.unref();
     }
 
@@ -259,6 +310,9 @@ export class HearingModule implements NimbiModule {
         return last.early ? last.early.catch(() => stt.final(last!.u.samples)) : stt.final(last.u.samples);
       },
       levels,
+      get othersSpeaking() {
+        return [...others].filter(([, o]) => o.seg.speaking).map(([id]) => id);
+      },
     };
     ctx.services.provide('hearing', service);
 

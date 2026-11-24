@@ -27,7 +27,7 @@ function setup(config: Record<string, unknown> = {}, turn?: TurnService) {
   k.add(hearing, provider('stt', stt));
   if (turn) k.add(provider('turn', turn));
   const events: [string, unknown][] = [];
-  for (const name of ['hear.start', 'hear.partial', 'hear.early', 'hear.early-dropped', 'hear.stop', 'hear.end', 'hear.failed'] as const) {
+  for (const name of ['hear.start', 'hear.partial', 'hear.early', 'hear.early-dropped', 'hear.stop', 'hear.end', 'hear.failed', 'hear.other-start', 'hear.other'] as const) {
     k.bus.on(name, (p) => {
       events.push([name, p]);
     });
@@ -47,6 +47,26 @@ function setup(config: Record<string, unknown> = {}, turn?: TurnService) {
 }
 
 describe('hearing', () => {
+  it('others: each person cut on their own and written down quickly, apart from the owner', async () => {
+    const h = setup({ earlyReplyMs: 0 });
+    await h.k.start();
+    const svc = h.k.services.get('hearing');
+    let t = 0;
+    for (; t < 600; t += 20) {
+      h.k.bus.emit('voice.other', { userId: 'u2', name: 'たなか', samples: packet(), at: t });
+      h.hearing.tick();
+    }
+    expect(svc.othersSpeaking).toEqual(['u2']);
+    expect(svc.speaking).toBe(false); // not the owner
+    h.silent(1400);
+    await flush();
+    expect(h.names()).toEqual(['hear.other-start', 'hear.other']);
+    expect(h.events[1]![1]).toMatchObject({ userId: 'u2', name: 'たなか', text: 'quick 600ms', durationMs: 600 });
+    expect(svc.othersSpeaking).toEqual([]);
+    expect(h.calls.every((c) => c.startsWith('partial'))).toBe(true);
+    await h.k.stop();
+  });
+
   it('cuts an utterance and gives the quick transcript; the accurate one on request', async () => {
     const h = setup({ earlyReplyMs: 0 });
     await h.k.start();
