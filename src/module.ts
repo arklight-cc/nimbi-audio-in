@@ -1,4 +1,5 @@
 import { parseSection, z, type HeardUtterance, type HearingService, type ModuleContext, type NimbiModule, type SttOutcome, type SttService, type TurnService } from '@arklight/nimbi-kernel';
+import { LevelTracker, RoomSense } from './levels.ts';
 import { IN_RATE, UtteranceSegmenter, type Utterance } from './segmenter.ts';
 
 export const hearingConfigSchema = z
@@ -39,6 +40,21 @@ export const hearingConfigSchema = z
     others: z.boolean().default(true),
     /** A gap this long ends someone else's utterance. */
     othersEndSilenceMs: z.number().int().positive().default(700),
+    /**
+     * Floors per person that follow their voice: the median of their last windowMs of audio less marginDb, within
+     * minDb..maxDb (the quiet floor keeps its distance below). Used once afterMs of their audio was heard.
+     */
+    adapt: z
+      .object({
+        on: z.boolean().default(true),
+        marginDb: z.number().positive().default(8),
+        minDb: z.number().min(-100).max(0).default(-40),
+        maxDb: z.number().min(-100).max(0).default(-18),
+        windowMs: z.number().int().positive().default(60_000),
+        afterMs: z.number().int().nonnegative().default(10_000),
+      })
+      .strict()
+      .default({}),
   })
   .strict();
 export type HearingConfig = z.output<typeof hearingConfigSchema>;
@@ -86,11 +102,18 @@ export class HearingModule implements NimbiModule {
     const stt: SttService = ctx.services.get('stt');
     const turn: TurnService | undefined = cfg.turnDetect && ctx.services.has('turn') ? ctx.services.get('turn') : undefined;
     const levels = { minVolumeDb: cfg.minVolumeDb, quietMinDb: cfg.quietMinDb };
+    // floors per person that follow the median of their voice (2026-11-25, the owner); the vol command fixes the owner's
+    const a = cfg.adapt;
+    const adapt = { owner: a.on };
+    const tracker = () => new LevelTracker({ marginDb: a.marginDb, minDb: a.minDb, maxDb: a.maxDb, windowMs: a.windowMs, afterMs: a.afterMs });
+    const ownerLevel = tracker();
+    const ownerFloors = () => (adapt.owner ? ownerLevel.floors(levels) : { ...levels, adapted: false });
+    const room = new RoomSense();
     const seg = new UtteranceSegmenter({
       endSilenceMs: cfg.endSilenceMs,
       maxMs: cfg.maxMs,
-      minVolumeDb: () => levels.minVolumeDb,
-      quietMinDb: () => levels.quietMinDb,
+      minVolumeDb: () => ownerFloors().minVolumeDb,
+      quietMinDb: () => ownerFloors().quietMinDb,
       quietSustainMs: cfg.quietSustainMs,
       pauseMs: cfg.earlyReplyMs || (turn ? 200 : 0),
     });
@@ -243,15 +266,20 @@ export class HearingModule implements NimbiModule {
       );
     };
 
-    bus.on('voice.audio', ({ samples, at }) => seg.push(samples, at));
+    bus.on('voice.audio', ({ samples, at }) => {
+      room.heard('owner', ownerLevel.push(samples), now());
+      seg.push(samples, at);
+    });
 
     // ---- others in the call: one segmenter each, the quick transcript only (2026-11-25) ----
-    const others = new Map<string, { seg: UtteranceSegmenter; name: string; lastAt: number }>();
+    const others = new Map<string, { seg: UtteranceSegmenter; name: string; lastAt: number; level: LevelTracker }>();
     const otherOf = (userId: string, name: string) => {
       let o = others.get(userId);
       if (!o) {
-        const s = new UtteranceSegmenter({ endSilenceMs: cfg.othersEndSilenceMs, maxMs: cfg.maxMs, minVolumeDb: () => levels.minVolumeDb, quietMinDb: () => levels.quietMinDb, quietSustainMs: cfg.quietSustainMs });
-        const entry = { seg: s, name, lastAt: now() };
+        const level = tracker();
+        const floors = () => (a.on ? level.floors(levels) : levels);
+        const s = new UtteranceSegmenter({ endSilenceMs: cfg.othersEndSilenceMs, maxMs: cfg.maxMs, minVolumeDb: () => floors().minVolumeDb, quietMinDb: () => floors().quietMinDb, quietSustainMs: cfg.quietSustainMs });
+        const entry = { seg: s, name, lastAt: now(), level };
         s.onStart = (at) => bus.emit('hear.other-start', { userId, name: entry.name, at });
         s.onEnd = (u) => {
           void stt.partial(u.samples).then(
@@ -278,15 +306,23 @@ export class HearingModule implements NimbiModule {
       o.lastAt = now();
       return o;
     };
-    if (cfg.others) bus.on('voice.other', ({ userId, name, samples, at }) => otherOf(userId, name).seg.push(samples, at));
+    if (cfg.others)
+      bus.on('voice.other', ({ userId, name, samples, at }) => {
+        const o = otherOf(userId, name);
+        room.heard(userId, o.level.push(samples), now());
+        o.seg.push(samples, at);
+      });
     const tickAll = () => {
       tick();
       const t = now();
+      let talking = seg.speaking ? 1 : 0;
       for (const [id, o] of others) {
         o.seg.tick(t);
+        if (o.seg.speaking) talking++;
         // someone quiet for ten minutes: let go of their segmenter (made again when they speak)
-        if (!o.seg.speaking && t - o.lastAt > 600_000) others.delete(id);
+        else if (t - o.lastAt > 600_000) others.delete(id);
       }
+      room.tick(talking, t);
     };
     this.tickFn = tickAll;
     if (this.ownTimer) {
@@ -313,17 +349,28 @@ export class HearingModule implements NimbiModule {
       get othersSpeaking() {
         return [...others].filter(([, o]) => o.seg.speaking).map(([id]) => id);
       },
+      room: () => room.read(now()),
     };
     ctx.services.provide('hearing', service);
 
+    const floorLine = (name: string, l: LevelTracker, follows: boolean) => {
+      const f = follows ? l.floors(levels) : { ...levels, adapted: false };
+      const how = f.adapted ? `following their voice, median ${l.median!.toFixed(0)} dB` : follows ? `the base until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : 'fixed';
+      return `${name}: voice floor ${f.minVolumeDb.toFixed(0)} dB, quiet floor ${f.quietMinDb.toFixed(0)} dB (${how})`;
+    };
     ctx.commands.register({
       name: 'vol',
       summary: 'show or set the loudness floors for voice',
-      usage: 'vol [dB] [quiet dB]',
-      description: 'Without arguments: the floors and the loudness of the last utterance.\nvol -20 -35 sets the voice floor and the quiet-voice floor (dB, 0 is the maximum).',
+      usage: 'vol [dB [quiet dB] | auto]',
+      description:
+        'Without arguments: the floors (each person\'s, following their voice) and the loudness of the last utterance.\nvol -20 -35 fixes the owner\'s voice floor and quiet-voice floor (dB, 0 is the maximum); vol auto lets them follow the voice again.',
       permission: 'control',
       run: ({ args, out }) => {
-        if (args.length > 0) {
+        if (args[0] === 'auto') {
+          adapt.owner = a.on;
+          if (!a.on) out('following the voice is off in the config ([hearing.adapt] on)');
+        } else if (args.length > 0) {
+          adapt.owner = false;
           const [v, q] = args.map(Number);
           const ok = (x: number | undefined) => x !== undefined && Number.isFinite(x) && x <= 0 && x >= -100;
           if (!ok(v) || (args.length > 1 && !ok(q))) throw new Error(`wants dB from -100 to 0, got "${args.join(' ')}"`);
@@ -331,11 +378,23 @@ export class HearingModule implements NimbiModule {
           if (args.length > 1) levels.quietMinDb = q!;
           if (levels.quietMinDb > levels.minVolumeDb) levels.quietMinDb = levels.minVolumeDb;
         }
-        out(`voice floor ${levels.minVolumeDb} dB, quiet floor ${levels.quietMinDb} dB`);
+        out(floorLine('owner', ownerLevel, adapt.owner));
+        for (const o of others.values()) out(floorLine(o.name, o.level, a.on));
         if (args.length === 0 && lastVoice) {
           const l = lastVoice;
           out(`last utterance: mean ${l.avgDb.toFixed(0)} dB, peak ${l.peakDb.toFixed(0)} dB, voiced ${Math.round(l.voicedMs)}ms${l.quiet ? ' (quiet)' : ''} "${l.text}"`);
         }
+      },
+    });
+    ctx.commands.register({
+      name: 'room',
+      summary: 'show how busy the call sounds',
+      usage: 'room',
+      description: 'From sound only: how many talk now, spoke in the last minute, how much of the last half minute someone talked and two or more at once, and how loud it is.',
+      permission: 'observe',
+      run: ({ out }) => {
+        const r = room.read(now());
+        out(`talking now ${r.talking}, spoke in the last minute ${r.speakers}, someone talking ${Math.round(r.busy * 100)}%, two or more at once ${Math.round(r.overlap * 100)}%, loudness ${r.loudDb.toFixed(0)} dB`);
       },
     });
     log.info(`hearing: end after ${cfg.endSilenceMs}ms${turn ? ', with end-of-turn detection' : ''}${cfg.earlyReplyMs ? `, early transcript after ${cfg.earlyReplyMs}ms` : ''}`);

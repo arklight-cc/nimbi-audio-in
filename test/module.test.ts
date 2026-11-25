@@ -43,7 +43,7 @@ function setup(config: Record<string, unknown> = {}, turn?: TurnService) {
     for (const end = t + ms; t < end; t += 20) hearing.tick();
   };
   const names = () => events.map(([n]) => n);
-  return { k, hearing, speak, silent, events, names, calls };
+  return { k, hearing, speak, silent, events, names, calls, now: () => t };
 }
 
 describe('hearing', () => {
@@ -165,8 +165,41 @@ describe('hearing', () => {
     const owner = { permissions: new Set(['observe', 'control'] as const) };
     expect(await h.k.commands.exec('vol -20 -35', owner, io)).toBe(0);
     expect(await h.k.commands.exec('vol 5', owner, io)).toBe(1);
-    expect(out).toEqual(['voice floor -20 dB, quiet floor -35 dB', 'ERR vol: wants dB from -100 to 0, got "5"']);
+    expect(out).toEqual(['owner: voice floor -20 dB, quiet floor -35 dB (fixed)', 'ERR vol: wants dB from -100 to 0, got "5"']);
     expect(h.k.services.get('hearing').levels).toEqual({ minVolumeDb: -20, quietMinDb: -35 });
+    out.length = 0;
+    expect(await h.k.commands.exec('vol auto', owner, io)).toBe(0);
+    expect(out[0]).toBe('owner: voice floor -20 dB, quiet floor -35 dB (the base until 10 s of their voice is heard (0 s so far))');
+    await h.k.stop();
+  });
+
+  it('a quiet speaker: after enough of their voice the floor follows it down, so their quiet voice still counts', async () => {
+    const h = setup({ earlyReplyMs: 0, adapt: { afterMs: 2000, windowMs: 4000 } });
+    await h.k.start();
+    // 600 is about -35 dB: under the base floor (-26), so at first only the quiet-voice path could start it
+    for (let i = 0; i < 120; i++) h.k.bus.emit('voice.audio', { samples: packet(600), at: 0 }); // 2.4 s of their voice
+    const out: string[] = [];
+    await h.k.commands.exec('vol', { permissions: new Set(['observe', 'control'] as const) }, { out: (l) => out.push(l), err: () => {} });
+    // median -35, less 8 = -43, kept at the lowest -40; the quiet floor 12 below
+    expect(out[0]).toBe('owner: voice floor -40 dB, quiet floor -52 dB (following their voice, median -35 dB)');
+    await h.k.stop();
+  });
+
+  it('senses the room from sound: who talks, how often, two at once', async () => {
+    const h = setup({ earlyReplyMs: 0 });
+    await h.k.start();
+    const svc = h.k.services.get('hearing');
+    for (let i = 0; i < 50; i++) {
+      h.k.bus.emit('voice.other', { userId: 'u2', name: 'たなか', samples: packet(), at: h.now() });
+      h.speak(20); // the owner at the same time
+    }
+    const r = svc.room();
+    expect(r).toMatchObject({ talking: 2, speakers: 2 });
+    expect(r.overlap).toBeGreaterThan(0.02);
+    expect(r.loudDb).toBeGreaterThan(-30);
+    h.silent(60_000);
+    expect(svc.room()).toMatchObject({ talking: 0, speakers: 0 });
+    expect(svc.room().busy).toBeLessThan(0.2);
     await h.k.stop();
   });
 });
