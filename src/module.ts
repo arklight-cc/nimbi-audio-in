@@ -284,7 +284,8 @@ export class HearingModule implements NimbiModule {
         s.onEnd = (u) => {
           void stt.partial(u.samples).then(
             (r) => {
-              if (!r.text.trim()) return;
+              // no words and no sound worth telling (a cough, laughter): nothing
+              if (!r.text.trim() && (!r.event || r.event === 'Speech' || r.event === 'Unknown')) return;
               bus.emit('hear.other', {
                 userId,
                 name: entry.name,
