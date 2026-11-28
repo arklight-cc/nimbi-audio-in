@@ -213,7 +213,7 @@ export class HearingModule implements NimbiModule {
       early = null;
       const id = nextId++;
       last = { id, u, early: spec?.result ?? null };
-      bus.emit('hear.stop', { id, at: now() });
+      bus.emit('hear.stop', { id, at: now(), voiceEndedAt: u.lastAudioAt });
       void (async () => {
         try {
           const specResult = spec ? await spec.result.catch(() => null) : null;
