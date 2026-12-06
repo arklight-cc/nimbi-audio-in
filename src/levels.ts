@@ -48,9 +48,23 @@ export class LevelTracker {
     return this.n * PACKET_MS;
   }
 
-  /** The median of their recent voice (dB), or null before enough was heard. */
+  /**
+   * Their median kept from the last run (dB), used until enough of their voice is heard in this one, so a
+   * restart does not put the floors back to the base (2026-12-06, the owner: a quiet microphone went unheard
+   * after each restart). Only the number is kept.
+   */
+  kept: number | null = null;
+  /** The median heard in this run (dB), or null before enough was heard. To keep for the next run. */
+  get heardMedian(): number | null {
+    return this.heardMs < this.o.afterMs ? null : this.median;
+  }
+  /** Whether the median now is the kept one (not enough heard in this run yet). */
+  get fromKept(): boolean {
+    return this.heardMs < this.o.afterMs && this.kept !== null;
+  }
+  /** The median of their recent voice (dB): kept from the last run before enough was heard, else null. */
   get median(): number | null {
-    if (this.heardMs < this.o.afterMs) return null;
+    if (this.heardMs < this.o.afterMs) return this.kept;
     if (this.cached === null || this.sinceSort >= 50) {
       const a = Array.from(this.ring.subarray(0, this.n)).sort((x, y) => x - y);
       this.cached = a[Math.floor(a.length / 2)]!;

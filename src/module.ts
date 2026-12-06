@@ -83,6 +83,7 @@ export class HearingModule implements NimbiModule {
   readonly wants = ['turn'];
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickFn: (() => void) | null = null;
+  private keepFn: (() => void) | null = null;
   private readonly now: () => number;
   private readonly ownTimer: boolean;
 
@@ -107,6 +108,16 @@ export class HearingModule implements NimbiModule {
     const adapt = { owner: a.on };
     const tracker = () => new LevelTracker({ marginDb: a.marginDb, minDb: a.minDb, maxDb: a.maxDb, windowMs: a.windowMs, afterMs: a.afterMs });
     const ownerLevel = tracker();
+    // the owner's median from the last run, until enough of their voice is heard in this one (2026-12-06)
+    const KEPT = 'ownerMedianDb';
+    const keptDb = ctx.state.get<number>(KEPT);
+    if (typeof keptDb === 'number' && Number.isFinite(keptDb) && keptDb <= 0 && keptDb >= -100) ownerLevel.kept = keptDb;
+    let keptAt = 0;
+    const keep = () => {
+      const m = ownerLevel.heardMedian;
+      if (m !== null) ctx.state.set(KEPT, Math.round(m * 10) / 10);
+    };
+    this.keepFn = keep;
     const ownerFloors = () => (adapt.owner ? ownerLevel.floors(levels) : { ...levels, adapted: false });
     const room = new RoomSense();
     const seg = new UtteranceSegmenter({
@@ -268,6 +279,11 @@ export class HearingModule implements NimbiModule {
 
     bus.on('voice.audio', ({ samples, at }) => {
       room.heard('owner', ownerLevel.push(samples), now());
+      // kept at most once a minute while they talk, and when the module stops
+      if (now() - keptAt >= 60_000 && ownerLevel.heardMedian !== null) {
+        keptAt = now();
+        keep();
+      }
       seg.push(samples, at);
     });
 
@@ -356,7 +372,7 @@ export class HearingModule implements NimbiModule {
 
     const floorLine = (name: string, l: LevelTracker, follows: boolean) => {
       const f = follows ? l.floors(levels) : { ...levels, adapted: false };
-      const how = f.adapted ? `following their voice, median ${l.median!.toFixed(0)} dB` : follows ? `the base until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : 'fixed';
+      const how = f.adapted ? `following their voice, median ${l.median!.toFixed(0)} dB${l.fromKept ? ` kept from the last run until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : ''}` : follows ? `the base until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : 'fixed';
       return `${name}: voice floor ${f.minVolumeDb.toFixed(0)} dB, quiet floor ${f.quietMinDb.toFixed(0)} dB (${how})`;
     };
     ctx.commands.register({
@@ -402,6 +418,8 @@ export class HearingModule implements NimbiModule {
   }
 
   async stop(): Promise<void> {
+    this.keepFn?.();
+    this.keepFn = null;
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
     this.tickFn = null;

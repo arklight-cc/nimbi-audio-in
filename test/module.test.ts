@@ -13,7 +13,7 @@ function provider<K extends 'stt' | 'turn'>(name: K, impl: K extends 'stt' ? Stt
   return { id: name, provides: [name], needs: [], start: async (ctx) => ctx.services.provide(name, impl as never), stop: async () => {} };
 }
 
-function setup(config: Record<string, unknown> = {}, turn?: TurnService) {
+function setup(config: Record<string, unknown> = {}, turn?: TurnService, dataRoot = mkdtempSync(join(tmpdir(), 'hearing-'))) {
   let t = 0;
   const calls: string[] = [];
   const say = (stage: string, s: Float32Array): SttOutcome => ({ text: `${stage} ${Math.round((s.length / 16000) * 1000)}ms`, ms: 5, ...(stage === 'quick' ? { event: 'Speech', emotion: 'HAPPY' } : {}) });
@@ -23,7 +23,7 @@ function setup(config: Record<string, unknown> = {}, turn?: TurnService) {
     final: async (s) => (calls.push(`final ${s.length}`), say('accurate', s)),
   };
   const hearing = new HearingModule({ now: () => t, timer: false });
-  const k = new Kernel({ config: { hearing: config }, dataRoot: mkdtempSync(join(tmpdir(), 'hearing-')) });
+  const k = new Kernel({ config: { hearing: config }, dataRoot });
   k.add(hearing, provider('stt', stt));
   if (turn) k.add(provider('turn', turn));
   const events: [string, unknown][] = [];
@@ -183,6 +183,32 @@ describe('hearing', () => {
     // median -35, less 8 = -43, kept at the lowest -40; the quiet floor 12 below
     expect(out[0]).toBe('owner: voice floor -40 dB, quiet floor -52 dB (following their voice, median -35 dB)');
     await h.k.stop();
+  });
+
+  it("keeps the owner's median for the next run, so a restart does not put the floor back to the base", async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hearing-'));
+    const cfg = { earlyReplyMs: 0, adapt: { afterMs: 2000, windowMs: 4000 } };
+    const vol = async (k: Kernel) => {
+      const out: string[] = [];
+      await k.commands.exec('vol', { permissions: new Set(['observe', 'control'] as const) }, { out: (l) => out.push(l), err: () => {} });
+      return out[0];
+    };
+    const first = setup(cfg, undefined, root);
+    await first.k.start();
+    for (let i = 0; i < 120; i++) first.k.bus.emit('voice.audio', { samples: packet(600), at: 0 }); // about -35 dB
+    await first.k.stop();
+    // the next run: the floor from the kept median at once, until enough is heard again
+    const next = setup(cfg, undefined, root);
+    await next.k.start();
+    expect(await vol(next.k)).toBe('owner: voice floor -40 dB, quiet floor -52 dB (following their voice, median -35 dB kept from the last run until 2 s of their voice is heard (0 s so far))');
+    for (let i = 0; i < 120; i++) next.k.bus.emit('voice.audio', { samples: packet(3000), at: 0 }); // about -21 dB, louder now
+    expect(await vol(next.k)).toBe('owner: voice floor -29 dB, quiet floor -41 dB (following their voice, median -21 dB)');
+    await next.k.stop();
+    // nothing kept yet: the base
+    const fresh = setup(cfg);
+    await fresh.k.start();
+    expect(await vol(fresh.k)).toMatch(/voice floor -26 dB.*the base until/);
+    await fresh.k.stop();
   });
 
   it('senses the room from sound: who talks, how often, two at once', async () => {
