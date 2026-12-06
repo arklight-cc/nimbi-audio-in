@@ -211,6 +211,19 @@ describe('hearing', () => {
     await fresh.k.stop();
   });
 
+  it('a share above the median: quieter sound between their words does not pull the floor down', async () => {
+    const h = setup({ earlyReplyMs: 0, adapt: { afterMs: 2000, windowMs: 4000, share: 0.8 } });
+    await h.k.start();
+    // 1.6 s of the room (about -50 dB) and 0.8 s of voice (about -21 dB): the median is the room
+    for (let i = 0; i < 80; i++) h.k.bus.emit('voice.audio', { samples: packet(100), at: 0 });
+    for (let i = 0; i < 40; i++) h.k.bus.emit('voice.audio', { samples: packet(3000), at: 0 });
+    const out: string[] = [];
+    await h.k.commands.exec('vol', { permissions: new Set(['observe', 'control'] as const) }, { out: (l) => out.push(l), err: () => {} });
+    expect(out[0]).toBe('owner: voice floor -29 dB, quiet floor -41 dB (following their voice, 80% level -21 dB)');
+    expect(out[1]).toBe("owner's levels in this run: 10% -50 dB, 50% -50 dB, 90% -21 dB (2 s heard)");
+    await h.k.stop();
+  });
+
   it('senses the room from sound: who talks, how often, two at once', async () => {
     const h = setup({ earlyReplyMs: 0 });
     await h.k.start();

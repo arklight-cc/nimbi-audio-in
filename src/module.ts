@@ -48,6 +48,8 @@ export const hearingConfigSchema = z
       .object({
         on: z.boolean().default(true),
         marginDb: z.number().positive().default(8),
+        /** Which share of their levels stands for their voice: 0.5 the median; higher when quieter sound comes too. */
+        share: z.number().min(0).max(1).default(0.5),
         minDb: z.number().min(-100).max(0).default(-40),
         maxDb: z.number().min(-100).max(0).default(-18),
         windowMs: z.number().int().positive().default(60_000),
@@ -106,7 +108,7 @@ export class HearingModule implements NimbiModule {
     // floors per person that follow the median of their voice (2026-11-25, the owner); the vol command fixes the owner's
     const a = cfg.adapt;
     const adapt = { owner: a.on };
-    const tracker = () => new LevelTracker({ marginDb: a.marginDb, minDb: a.minDb, maxDb: a.maxDb, windowMs: a.windowMs, afterMs: a.afterMs });
+    const tracker = () => new LevelTracker({ marginDb: a.marginDb, minDb: a.minDb, maxDb: a.maxDb, windowMs: a.windowMs, afterMs: a.afterMs, share: a.share });
     const ownerLevel = tracker();
     // the owner's median from the last run, until enough of their voice is heard in this one (2026-12-06)
     const KEPT = 'ownerMedianDb';
@@ -372,7 +374,7 @@ export class HearingModule implements NimbiModule {
 
     const floorLine = (name: string, l: LevelTracker, follows: boolean) => {
       const f = follows ? l.floors(levels) : { ...levels, adapted: false };
-      const how = f.adapted ? `following their voice, median ${l.median!.toFixed(0)} dB${l.fromKept ? ` kept from the last run until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : ''}` : follows ? `the base until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : 'fixed';
+      const how = f.adapted ? `following their voice, ${a.share === 0.5 ? 'median' : `${Math.round(a.share * 100)}% level`} ${l.median!.toFixed(0)} dB${l.fromKept ? ` kept from the last run until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : ''}` : follows ? `the base until ${Math.round(a.afterMs / 1000)} s of their voice is heard (${Math.round(l.heardMs / 1000)} s so far)` : 'fixed';
       return `${name}: voice floor ${f.minVolumeDb.toFixed(0)} dB, quiet floor ${f.quietMinDb.toFixed(0)} dB (${how})`;
     };
     ctx.commands.register({
@@ -396,6 +398,8 @@ export class HearingModule implements NimbiModule {
           if (levels.quietMinDb > levels.minVolumeDb) levels.quietMinDb = levels.minVolumeDb;
         }
         out(floorLine('owner', ownerLevel, adapt.owner));
+        const sp = ownerLevel.spread();
+        if (args.length === 0 && sp) out(`owner's levels in this run: 10% ${sp.p10.toFixed(0)} dB, 50% ${sp.p50.toFixed(0)} dB, 90% ${sp.p90.toFixed(0)} dB (${Math.round(ownerLevel.heardMs / 1000)} s heard)`);
         for (const o of others.values()) out(floorLine(o.name, o.level, a.on));
         if (args.length === 0 && lastVoice) {
           const l = lastVoice;

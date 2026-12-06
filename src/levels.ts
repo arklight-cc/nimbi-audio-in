@@ -9,6 +9,12 @@ export type AdaptOptions = {
   /** How much of their audio (ms) is kept for the median, and how much is needed before it is used. */
   windowMs: number;
   afterMs: number;
+  /**
+   * Which share of their levels stands for their voice (left out: 0.5, the median). Higher when Discord also
+   * sends their quieter sound (breath, the room) between words, so the median is more that than voice
+   * (2026-12-06, the owner's new microphone: the median 30 dB below their voice).
+   */
+  share?: number;
 };
 
 /** One packet is about 20 ms. */
@@ -66,11 +72,22 @@ export class LevelTracker {
   get median(): number | null {
     if (this.heardMs < this.o.afterMs) return this.kept;
     if (this.cached === null || this.sinceSort >= 50) {
-      const a = Array.from(this.ring.subarray(0, this.n)).sort((x, y) => x - y);
-      this.cached = a[Math.floor(a.length / 2)]!;
+      this.sorted = Array.from(this.ring.subarray(0, this.n)).sort((x, y) => x - y);
+      this.cached = this.at_(this.o.share ?? 0.5);
       this.sinceSort = 0;
     }
     return this.cached;
+  }
+  private sorted: number[] = [];
+  private at_(q: number): number {
+    const a = this.sorted;
+    return a[Math.min(a.length - 1, Math.floor(a.length * q))]!;
+  }
+  /** How their levels spread in this run (dB at 10%, 50% and 90%), or null before anything was heard. */
+  spread(): { p10: number; p50: number; p90: number } | null {
+    if (this.n === 0) return null;
+    this.sorted = Array.from(this.ring.subarray(0, this.n)).sort((x, y) => x - y);
+    return { p10: this.at_(0.1), p50: this.at_(0.5), p90: this.at_(0.9) };
   }
 
   /**
