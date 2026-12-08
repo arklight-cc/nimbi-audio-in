@@ -77,12 +77,21 @@ type Early = {
  * early transcript -> at the end, the quick transcript (hear.end) and, when asked, the accurate one.
  * While watched, a quick transcript of the audio so far every partialEveryMs (hear.partial).
  */
+/** Speech recognition that hears nothing: what hearing uses when no module provides stt. */
+const DEAF: SttService = {
+  busy: false,
+  partial: async () => ({ text: '', ms: 0 }),
+  final: async () => ({ text: '', ms: 0 }),
+};
+
 export class HearingModule implements NimbiModule {
   readonly id = 'hearing';
   readonly configSection = 'hearing';
   readonly provides = ['hearing'];
-  readonly needs = ['stt'];
-  readonly wants = ['turn'];
+  readonly needs = [];
+  // speech recognition when there is one: without it (no model set, as in a new character) she hears nothing,
+  // and everything else still runs (a character to text with)
+  readonly wants = ['stt', 'turn'];
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickFn: (() => void) | null = null;
   private keepFn: (() => void) | null = null;
@@ -102,7 +111,8 @@ export class HearingModule implements NimbiModule {
 
   async start(ctx: ModuleContext): Promise<void> {
     const cfg = parseSection(hearingConfigSchema, ctx.config, 'hearing');
-    const stt: SttService = ctx.services.get('stt');
+    const stt: SttService = ctx.services.has('stt') ? ctx.services.get('stt') : DEAF;
+    if (stt === DEAF) ctx.log.warn('hearing is off: no speech recognition (set stt in the config)');
     const turn: TurnService | undefined = cfg.turnDetect && ctx.services.has('turn') ? ctx.services.get('turn') : undefined;
     const levels = { minVolumeDb: cfg.minVolumeDb, quietMinDb: cfg.quietMinDb };
     // floors per person that follow the median of their voice (2026-11-25, the owner); the vol command fixes the owner's
