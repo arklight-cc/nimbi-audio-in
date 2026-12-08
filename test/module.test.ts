@@ -10,7 +10,7 @@ const packet = (level = 3000) => new Float32Array(320).fill(level / 32768);
 const flush = () => new Promise((r) => setImmediate(r));
 
 function provider<K extends 'stt' | 'turn'>(name: K, impl: K extends 'stt' ? SttService : TurnService): NimbiModule {
-  return { id: name, provides: [name], needs: [], start: async (ctx) => ctx.services.provide(name, impl as never), stop: async () => {} };
+  return { id: name, provides: [name], start: async (ctx) => ctx.services.provide(name, impl as never), stop: async () => {} };
 }
 
 function setup(config: Record<string, unknown> = {}, turn?: TurnService, dataRoot = mkdtempSync(join(tmpdir(), 'hearing-'))) {
@@ -47,6 +47,16 @@ function setup(config: Record<string, unknown> = {}, turn?: TurnService, dataRoo
 }
 
 describe('hearing', () => {
+  it('without speech recognition there is no hearing, and the core still starts', async () => {
+    const k = new Kernel({ config: {}, dataRoot: mkdtempSync(join(tmpdir(), 'hearing-')) });
+    k.add(new HearingModule({ timer: false }));
+    await k.start();
+    expect(k.services.has('hearing')).toBe(false);
+    expect(k.status()).toEqual([{ id: 'hearing', state: 'running' }]);
+    expect(k.logs.recent().some((r) => r.msg.startsWith('hearing is off'))).toBe(true);
+    await k.stop();
+  });
+
   it('others: each person cut on their own and written down quickly, apart from the owner', async () => {
     const h = setup({ earlyReplyMs: 0 });
     await h.k.start();
